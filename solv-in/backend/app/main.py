@@ -2153,6 +2153,18 @@ def create_claim_from_email_intake(
     )
     if not record:
         raise HTTPException(status_code=409, detail="The email must be reviewed first and must not already be converted.")
+    if not record.get("tenant_id"):
+        collection.update_one(
+            _intake_filter(user, intake_id) | {"conversion_state": "Processing"},
+            {"$set": {
+                "conversion_state": "Needs Ownership Review",
+                "conversion_error": "Assign this legacy email intake to an active insurer tenant before conversion.",
+            }},
+        )
+        raise HTTPException(
+            status_code=409,
+            detail="This email intake has no insurer tenant assignment. Assign it to an active insurer tenant before converting it to a claim.",
+        )
     confirmed_type = record.get("confirmed_claim_type") or record.get("suggested_claim_type")
     if ((confirmed_type == "Property" and payload.claim_type != "Property") or
         (confirmed_type == "Commercial Casualty" and
