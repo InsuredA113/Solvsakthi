@@ -24,6 +24,43 @@ EXPECTED_CLAIM_COUNT = 185
 MIGRATION_RULE = "chat_first_93_then_gpt_remaining_by_claim_id"
 
 
+def build_claim_assignments(claims, chat_tenant_id: str, gpt_tenant_id: str,
+                            expected_count: int = EXPECTED_CLAIM_COUNT):
+    """Validate and deterministically assign legacy claims without writing data."""
+    if not chat_tenant_id or not gpt_tenant_id or chat_tenant_id == gpt_tenant_id:
+        raise ValueError("Chat Insurance and GPT Insurance must use different non-empty tenant IDs.")
+    if expected_count <= CHAT_INSURANCE_COUNT:
+        raise ValueError(f"Expected claim count must be greater than {CHAT_INSURANCE_COUNT}.")
+    if len(claims) != expected_count:
+        raise ValueError(
+            f"Expected exactly {expected_count} claims, found {len(claims)}. "
+            "Stop and review the inventory; do not apply this split."
+        )
+
+    ordered = sorted(claims, key=lambda row: (str(row.get("claim_id") or ""), str(row["_id"])))
+    claim_ids = [row.get("claim_id") for row in ordered]
+    if any(not isinstance(value, str) or not value.strip() for value in claim_ids):
+        raise ValueError("At least one claim has a missing/invalid Claim ID.")
+    if len(set(claim_ids)) != len(claim_ids):
+        raise ValueError("Duplicate Claim IDs found; no migration performed.")
+
+    assignments = [
+        (claim, chat_tenant_id if index < CHAT_INSURANCE_COUNT else gpt_tenant_id)
+        for index, claim in enumerate(ordered)
+    ]
+    conflicts = [
+        claim.get("claim_id")
+        for claim, target in assignments
+        if claim.get("tenant_id") not in (None, "") and claim.get("tenant_id") != target
+    ]
+    if conflicts:
+        raise ValueError(
+            f"{len(conflicts)} claims already have a different tenant assignment. "
+            "No records changed; inspect these conflicts manually."
+        )
+    return assignments
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--chat-tenant-id", required=True, help="Active Chat Insurance tenant ID.")
@@ -72,27 +109,12 @@ def main() -> int:
                 "Stop and review the inventory; do not apply this split."
             )
 
-        claims.sort(key=lambda row: (str(row.get("claim_id") or ""), str(row["_id"])))
-        claim_ids = [row.get("claim_id") for row in claims]
-        if any(not isinstance(value, str) or not value.strip() for value in claim_ids):
-            parser.error("At least one claim has a missing/invalid Claim ID.")
-        if len(set(claim_ids)) != len(claim_ids):
-            parser.error("Duplicate Claim IDs found; no migration performed.")
-
-        assignments = [
-            (claim, args.chat_tenant_id if index < CHAT_INSURANCE_COUNT else args.gpt_tenant_id)
-            for index, claim in enumerate(claims)
-        ]
-        conflicts = [
-            (claim.get("claim_id"), claim.get("tenant_id"), target)
-            for claim, target in assignments
-            if claim.get("tenant_id") not in (None, "") and claim.get("tenant_id") != target
-        ]
-        if conflicts:
-            parser.error(
-                f"{len(conflicts)} claims already have a different tenant assignment. "
-                "No records changed; inspect these conflicts manually."
+        try:
+            assignments = build_claim_assignments(
+                claims, args.chat_tenant_id, args.gpt_tenant_id, args.expected_count
             )
+        except ValueError as exc:
+            parser.error(str(exc))
 
         chat_claims = assignments[:CHAT_INSURANCE_COUNT]
         gpt_claims = assignments[CHAT_INSURANCE_COUNT:]
