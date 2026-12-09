@@ -519,3 +519,53 @@ def test_manual_email_intake_model_accepts_tenant_assignment():
         subject="Sample FNOL", body_text="Loss details",
     )
     assert payload.tenant_id == "ten_alpha"
+
+
+class LegacyIntakeCollection:
+    def __init__(self):
+        self.updates = []
+
+    def find_one_and_update(self, query, update, **kwargs):
+        return {
+            "intake_id": "legacy-intake-1",
+            "review_status": "Reviewed",
+            "conversion_state": "Processing",
+            "suggested_claim_type": "Property",
+        }
+
+    def update_one(self, query, update):
+        self.updates.append((query, update))
+
+
+class ClaimsWithoutTenantMigration:
+    def __init__(self):
+        self.inserted = []
+
+    def create_index(self, *args, **kwargs):
+        return "source_intake_id_unique"
+
+    def find_one(self, query, projection=None):
+        return None
+
+    def insert_one(self, record):
+        self.inserted.append(record)
+
+
+def test_super_admin_cannot_convert_legacy_email_intake_without_tenant(monkeypatch):
+    intake = LegacyIntakeCollection()
+    claims = ClaimsWithoutTenantMigration()
+    db = FakeDatabase(email_intake=intake, claims=claims)
+    monkeypatch.setattr(main, "get_database", lambda: db)
+    monkeypatch.setattr(main, "database_is_available", lambda: True)
+
+    with pytest.raises(HTTPException) as error:
+        main.create_claim_from_email_intake(
+            "legacy-intake-1",
+            None,
+            {"role": "Super Administrator", "email": "admin@example.test"},
+        )
+
+    assert error.value.status_code == 409
+    assert "no insurer tenant assignment" in error.value.detail
+    assert claims.inserted == []
+    assert intake.updates[-1][1]["$set"]["conversion_state"] == "Needs Ownership Review"
